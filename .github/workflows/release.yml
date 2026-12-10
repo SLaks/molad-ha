@@ -1,0 +1,152 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Integration version to release (e.g. 0.7.0)"
+        required: true
+        type: string
+      molad_version:
+        description: "Version of fork molad library to pin, or 'latest'"
+        required: false
+        default: "latest"
+        type: string
+      molad_repo:
+        description: "GitHub owner/repo of molad library fork (defaults to <repo owner>/molad)"
+        required: false
+        default: ""
+        type: string
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Resolve release inputs
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            RAW_VERSION="${{ inputs.version }}"
+            MOLAD_REPO="${{ inputs.molad_repo }}"
+            MOLAD_VERSION="${{ inputs.molad_version }}"
+          else
+            RAW_VERSION="${GITHUB_REF_NAME}"
+            MOLAD_REPO=""
+            MOLAD_VERSION="latest"
+          fi
+          VERSION="${RAW_VERSION#v}"
+          TAG="v${VERSION}"
+          if [[ -z "${MOLAD_REPO}" ]]; then
+            MOLAD_REPO="${GITHUB_REPOSITORY_OWNER}/molad"
+          fi
+          if [[ -z "${MOLAD_VERSION}" ]]; then
+            MOLAD_VERSION="latest"
+          fi
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              echo "Error: tag ${TAG} already exists" >&2
+              exit 1
+            fi
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "molad_repo=${MOLAD_REPO}" >> "$GITHUB_OUTPUT"
+          echo "molad_version=${MOLAD_VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Update or verify manifest.json
+        id: prep
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            python scripts/release.py \
+              --version "${{ steps.version.outputs.version }}" \
+              --molad-repo "${{ steps.version.outputs.molad_repo }}" \
+              --molad-version "${{ steps.version.outputs.molad_version }}"
+          else
+            python scripts/release.py \
+              --version "${{ steps.version.outputs.version }}" \
+              --molad-repo "${{ steps.version.outputs.molad_repo }}" \
+              --check
+          fi
+
+      - name: Validate integration with hassfest
+        uses: home-assistant/actions/hassfest@master
+
+      - name: Verify dependency installation and integration smoke test
+        env:
+          MOLAD_VERSION: ${{ steps.prep.outputs.molad_version }}
+          MOLAD_REQUIREMENT: ${{ steps.prep.outputs.molad_requirement }}
+        run: |
+          python -m pip install --upgrade pip uv
+          uv venv /tmp/verify-venv
+          uv pip install --python /tmp/verify-venv/bin/python --index-strategy unsafe-first-match --upgrade "$MOLAD_REQUIREMENT"
+          /tmp/verify-venv/bin/python - <<'EOF'
+          import datetime
+          import os
+          import py_compile
+          from importlib.metadata import version
+          from types import SimpleNamespace
+          from molad.helper import MoladHelper
+
+          expected_ver = os.environ["MOLAD_VERSION"]
+          actual_ver = version("molad")
+          assert actual_ver == expected_ver, f"Expected molad=={expected_ver}, got {actual_ver}"
+
+          mh = MoladHelper(
+              SimpleNamespace(latitude=40.7128, longitude=-74.0060, time_zone="America/New_York")
+          )
+          details = mh.get_molad(datetime.datetime(2024, 4, 15, 21, 0))
+          assert details.molad.timestamp is not None
+          assert details.kiddush_levana.can_say is True
+
+          for module in ("__init__", "config_flow", "const", "sensor", "binary_sensor"):
+              py_compile.compile(f"custom_components/molad/{module}.py", doraise=True)
+
+          print("Verified molad", actual_ver, "and compiled integration modules")
+          EOF
+
+      - name: Commit manifest bump and push tag
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          TAG="${{ steps.version.outputs.tag }}"
+          MOLAD_VERSION="${{ steps.prep.outputs.molad_version }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet custom_components/molad/manifest.json; then
+            git add custom_components/molad/manifest.json
+            git commit -m "Release ${TAG} (molad v${MOLAD_VERSION})"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
+          git tag -a "${TAG}" -m "Release ${TAG}"
+          git push origin "refs/tags/${TAG}"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.version.outputs.tag }}"
+          MOLAD_REPO="${{ steps.version.outputs.molad_repo }}"
+          MOLAD_VERSION="${{ steps.prep.outputs.molad_version }}"
+          gh release create "${TAG}" \
+            --title "${TAG}" \
+            --notes "Pins [\`${MOLAD_REPO}\` v${MOLAD_VERSION}](https://github.com/${MOLAD_REPO}/releases/tag/v${MOLAD_VERSION})." \
+            --generate-notes
