@@ -2,7 +2,7 @@
   "domain": "molad",
   "name": "Molad Sensor",
   "categories": [
-    "utility"
+    "productivity_information"
   ],
   "codeowners": [
     "@chaimchaikin"
